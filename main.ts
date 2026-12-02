@@ -22,15 +22,30 @@ const EMPTY = 2;
 const PROBE_DEPTH = 1; // probe at DFS nodes of depth <= this
 const PROBE_PASSES = 6; // max full probing passes per probe() call
 const PROBE_ALLOWANCE = 400000; // max line solves one probe() call may spend
+// Probing only pays when the unknown set is small enough for trials to
+// cascade; on the 60-70-side instances it burns work for nothing, so it
+// is skipped there and the budget goes to DFS instead.
+const PROBE_GATE = 2500; // max unknown cells for probing to run at all
 // Per-instance line-solve budget by grid area (set after practice runs).
 // Small instances finish far below these caps; the caps exist so one
-// pathological instance cannot eat the shared 60 s wall.
+// pathological instance cannot eat the shared 60 s wall. The 60-70-side
+// instances are propagation-proof (slack ~15 per line): no exact method
+// in this entry solves them, so their cap is small on purpose — they get
+// propagation plus a bounded DFS attempt, then a partial grid.
 function instanceBudget(w, h) {
   const area = w * h;
   if (area <= 900) return 150000;
-  if (area <= 2500) return 600000;
-  return 4000000;
+  if (area <= 2500) return 250000;
+  return 120000;
 }
+
+// Global work budget for the whole 10-instance set (counted line solves).
+// Per-instance caps above are worst cases; this cap bounds the total wall
+// so one hard set cannot time out the run. Instances run in id order, so
+// the small ones (which solve) bank their points first. Every instance
+// keeps a 2,000-work floor so propagation alone always gets a chance.
+const GLOBAL_WORK_BUDGET = 700000;
+const INSTANCE_WORK_FLOOR = 2000;
 
 // ---- line solver scratch (shared; solveLine is never re-entrant) ----
 const MAX_SIDE = 256;
@@ -45,8 +60,7 @@ const diffArr = new Int16Array(MAX_SIDE + 1);
 // out: Int8Array(L) receiving the line with every forced cell filled in.
 // Returns -1 on contradiction, 0 if nothing new was forced, 1 if cells
 // were forced. `out` is only meaningful when the return is 0 or 1.
-export function solveLine(line, clue, out) {
-  const L = line.length;
+export function solveLine(line, L, clue, out) {
   const k = clue.length;
   const W = L + 1;
   let total = 0;
@@ -215,6 +229,10 @@ class Solver {
     this.work = 0;
     this.limit = budget;
     this.exhausted = false;
+    // Per-line unknown counts for the LIVE board only (incremental, so
+    // picking the most constrained line is O(H+W) instead of O(W*H)).
+    this.rowU = new Int32Array(this.H).fill(this.W);
+    this.colU = new Int32Array(this.W).fill(this.H);
   }
 
   // Mark a row/column dirty (queue it for solving) if not already queued.
@@ -240,6 +258,10 @@ class Solver {
     board.unknown--;
     const r = (idx / this.W) | 0;
     const c = idx % this.W;
+    if (board === this.live) {
+      this.rowU[r]--;
+      this.colU[c]--;
+    }
     this.markLine(board, r);
     this.markLine(board, this.H + c);
   }
@@ -248,10 +270,15 @@ class Solver {
   // back to UNKNOWN. The dirty queue is discarded; callers re-mark what
   // they need (at a branch point the queue is empty by construction).
   restore(board, mark) {
+    const isLive = board === this.live;
     while (board.trail.length > mark) {
       const idx = board.trail.pop();
       board.grid[idx] = UNKNOWN;
       board.unknown++;
+      if (isLive) {
+        this.rowU[(idx / this.W) | 0]++;
+        this.colU[idx % this.W]++;
+      }
     }
     board.qHead = 0;
     board.qTail = 0;
@@ -287,7 +314,7 @@ class Solver {
         for (let i = 0; i < L; i++) line[i] = board.grid[i * W + lineIdx];
       }
       this.work++;
-      const res = solveLine(line, clue, out);
+      const res = solveLine(line, L, clue, out);
       if (res < 0) return 'contradiction';
       if (res === 0) continue;
       if (isRow) {
@@ -401,22 +428,20 @@ class Solver {
   }
 
   // First unknown cell of the line (row or column) with the fewest
-  // unknowns. Deterministic tie-break: rows before columns, lowest index.
+  // unknowns, from the incremental per-line counts. Deterministic
+  // tie-break: rows before columns, lowest index.
   pickBranch() {
     let bestLine = -1;
     let bestCount = this.N + 1;
     for (let r = 0; r < this.H; r++) {
-      let n = 0;
-      const base = r * this.W;
-      for (let c = 0; c < this.W; c++) if (this.live.grid[base + c] === UNKNOWN) n++;
+      const n = this.rowU[r];
       if (n > 0 && n < bestCount) {
         bestCount = n;
         bestLine = r;
       }
     }
     for (let c = 0; c < this.W; c++) {
-      let n = 0;
-      for (let r = 0; r < this.H; r++) if (this.live.grid[r * this.W + c] === UNKNOWN) n++;
+      const n = this.colU[c];
       if (n > 0 && n < bestCount) {
         bestCount = n;
         bestLine = this.H + c;
@@ -445,7 +470,7 @@ class Solver {
       this.exhausted = true;
       return false;
     }
-    if (depth <= PROBE_DEPTH) {
+    if (depth <= PROBE_DEPTH && this.live.unknown <= PROBE_GATE) {
       const ps = this.probe();
       if (ps === 'solved') return true;
       if (ps === 'contradiction') return false;
@@ -533,8 +558,8 @@ function gridToText(grid, w, h) {
   return out.join('\n') + '\n';
 }
 
-function solveInstance(puzzle) {
-  const solver = new Solver(puzzle, instanceBudget(puzzle.width, puzzle.height));
+function solveInstance(puzzle, budget) {
+  const solver = new Solver(puzzle, budget);
   let solved = false;
   try {
     solved = solver.solve();
@@ -542,17 +567,18 @@ function solveInstance(puzzle) {
     solved = false;
   }
   if (solved && solver.live.unknown === 0 && verifyGrid(solver.live.grid, puzzle)) {
-    return solver.live.grid;
+    return { grid: solver.live.grid, work: solver.work };
   }
   // Partial grid: whatever propagation reached, unknowns written as '.'.
   // Always a valid-format answer, so the entry keeps passed = 1.
-  return solver.live.grid;
+  return { grid: solver.live.grid, work: solver.work };
 }
 
 function main() {
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
   const ids = readdirSync(I).sort();
+  let remaining = GLOBAL_WORK_BUDGET;
   for (const id of ids) {
     let puzzle = null;
     try {
@@ -560,9 +586,15 @@ function main() {
     } catch (e) {
       continue;
     }
+    const budget = Math.min(
+      instanceBudget(puzzle.width, puzzle.height),
+      Math.max(INSTANCE_WORK_FLOOR, remaining),
+    );
     let grid;
     try {
-      grid = solveInstance(puzzle);
+      const res = solveInstance(puzzle, budget);
+      grid = res.grid;
+      remaining -= res.work;
     } catch (e) {
       grid = new Int8Array(puzzle.width * puzzle.height);
     }
